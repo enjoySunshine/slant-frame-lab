@@ -3,6 +3,7 @@ import { ResizeStrategy } from "./constants.js";
 import { z } from "zod";
 
 import Resize from "./modules/resize.js";
+import { resizeHalf } from "./modules/resize-half.js";
 import { operations as Resize2 } from "./modules/resize2.js";
 
 export * from "./constants.js";
@@ -105,6 +106,16 @@ export const methods = {
       };
       Resize2[mode](image.bitmap, dst);
       image.bitmap = dst;
+    } else if (
+      !mode &&
+      w === (image.bitmap.width >> 1) &&
+      h === (image.bitmap.height >> 1) &&
+      image.bitmap.width % 2 === 0 &&
+      image.bitmap.height % 2 === 0
+    ) {
+      // Fused fast path for exact half-size downscales. Produces the same
+      // bytes as the two-pass resizer below, but is considerably faster.
+      image.bitmap = resizeHalf(image.bitmap);
     } else {
       const resize = new (Resize as unknown as Constructable<ResizeClass>)(
         image.bitmap.width,

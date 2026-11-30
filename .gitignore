@@ -56,3 +56,5 @@ es/
 jimp.js.*
 repro-playground.js
 **/src/package.json
+# pnpm local store (used when the global store is unavailable)
+.pnpm-store/

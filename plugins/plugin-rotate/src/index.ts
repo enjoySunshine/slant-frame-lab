@@ -1,6 +1,6 @@
 import { ResizeStrategy, methods as resizeMethods } from "@jimp/plugin-resize";
 import { JimpClass } from "@jimp/types";
-import { clone } from "@jimp/utils";
+import { clone, limit255 } from "@jimp/utils";
 import { composite } from "@jimp/core";
 import { methods as cropMethods } from "@jimp/plugin-crop";
 import { z } from "zod";
@@ -109,6 +109,172 @@ function createTranslationFunction(deltaX: number, deltaY: number) {
       y: y + deltaY,
     };
   };
+}
+
+/**
+ * Compose a source pixel over a solid background with Source Over blending.
+ *
+ * The generic `composite` implementation converts every channel to a 0–1
+ * float, blends, and converts back. For the rotate path the destination is
+ * always a single solid background colour, so the result depends only on the
+ * 256 alpha values and 256 colour values of the source pixel. Pre-computing
+ * those results in a lookup table gives exactly the same bytes as the generic
+ * path (same operations and same rounding) without the per-pixel float work.
+ */
+function createCompositeLUT(background: number) {
+  background >>>= 0;
+  const destA = (background & 0xff) / 255;
+  const destB = ((background >>> 8) & 0xff) / 255;
+  const destG = ((background >>> 16) & 0xff) / 255;
+  const destR = ((background >>> 24) & 0xff) / 255;
+
+  const red = new Uint8Array(65536);
+  const green = new Uint8Array(65536);
+  const blue = new Uint8Array(65536);
+  const alpha = new Uint8Array(256);
+
+  for (let srcA = 0; srcA < 256; srcA++) {
+    const a = srcA / 255;
+    const outA = destA + a - destA * a;
+    alpha[srcA] = limit255(outA * 255);
+
+    for (let srcC = 0; srcC < 256; srcC++) {
+      const c = srcC / 255;
+      const index = (srcA << 8) | srcC;
+      // Keep the exact operation order of `srcOver` in composite-modes so
+      // the float rounding matches bit-for-bit.
+      red[index] = limit255(((c * a + destR * destA * (1 - a)) / outA) * 255);
+      green[index] = limit255(
+        ((c * a + destG * destA * (1 - a)) / outA) * 255
+      );
+      blue[index] = limit255(((c * a + destB * destA * (1 - a)) / outA) * 255);
+    }
+  }
+
+  return { red, green, blue, alpha };
+}
+
+/**
+ * Fast path for the default (bilinear) resize mode of `advancedRotate`.
+ *
+ * Instead of materialising the padded square intermediate image and then
+ * rotating and cropping it, this samples the source image directly for every
+ * output pixel and composites it over the background inline. The coordinate
+ * arithmetic is kept exactly as in the generic loop so the output is
+ * byte-for-byte identical.
+ */
+function advancedRotateResize<I extends JimpClass>(image: I, deg: number) {
+  const rad = (deg * Math.PI) / 180;
+  const cosine = Math.cos(rad);
+  const sine = Math.sin(rad);
+
+  const width = image.bitmap.width;
+  const height = image.bitmap.height;
+
+  let w =
+    Math.ceil(Math.abs(width * cosine) + Math.abs(height * sine)) + 1;
+  let h =
+    Math.ceil(Math.abs(width * sine) + Math.abs(height * cosine)) + 1;
+
+  // Ensure destination to have even size to a better result.
+  if (w % 2 !== 0) {
+    w++;
+  }
+
+  if (h % 2 !== 0) {
+    h++;
+  }
+
+  const max = Math.max(w, h, width, height);
+  const bW = max;
+  const bH = max;
+
+  // Position of the source image inside the padded square.
+  const sourceX = Math.round(bW / 2 - width / 2);
+  const sourceY = Math.round(bH / 2 - height / 2);
+
+  // Crop window inside the padded square.
+  const cropX = Math.round(Math.max(bW / 2 - w / 2, 0));
+  const cropY = Math.round(Math.max(bH / 2 - h / 2, 0));
+
+  const background = image.background >>> 0;
+  const bgR = (background >>> 24) & 0xff;
+  const bgG = (background >>> 16) & 0xff;
+  const bgB = (background >>> 8) & 0xff;
+  const bgA = background & 0xff;
+  // A fully transparent background means an opaque source pixel composites
+  // to itself exactly, so the common fully-opaque case needs no lookup at
+  // all. Build the table lazily for the remaining partial-alpha pixels.
+  const identityForOpaque = bgA === 0;
+  let lut: ReturnType<typeof createCompositeLUT> | undefined;
+
+  const src = image.bitmap.data;
+  const dst = Buffer.alloc(w * h * 4);
+
+  for (let dy = 0; dy < h; dy++) {
+    const cartesianY = cropY + dy + 1 - bH / 2;
+    const dstRow = dy * w;
+
+    for (let dx = 0; dx < w; dx++) {
+      const cartesianX = cropX + dx + 1 - bW / 2;
+      const sourceXf = cosine * cartesianX - sine * cartesianY + bW / 2 + 0.5;
+      const sourceYf = cosine * cartesianY + sine * cartesianX + bH / 2 + 0.5;
+
+      let outR = bgR;
+      let outG = bgG;
+      let outB = bgB;
+      let outA = bgA;
+
+      if (
+        sourceXf >= 0 &&
+        sourceXf < bW &&
+        sourceYf >= 0 &&
+        sourceYf < bH
+      ) {
+        // Combine the coordinates into a single index exactly like the
+        // generic loop. This matters: rounding of the combined value can
+        // differ from flooring the coordinates independently.
+        const pixel = (bW * (sourceYf | 0) + sourceXf) | 0;
+        const row = (pixel / bW) | 0;
+        const col = pixel - row * bW;
+        const srcX = col - sourceX;
+        const srcY = row - sourceY;
+
+        if (srcX >= 0 && srcX < width && srcY >= 0 && srcY < height) {
+          const idx = (srcY * width + srcX) << 2;
+          const srcR = src[idx]!;
+          const srcG = src[idx + 1]!;
+          const srcB = src[idx + 2]!;
+          const srcA = src[idx + 3]!;
+
+          if (identityForOpaque && srcA === 255) {
+            outR = srcR;
+            outG = srcG;
+            outB = srcB;
+            outA = 255;
+          } else {
+            lut ??= createCompositeLUT(background);
+            outR = lut.red[(srcA << 8) | srcR]!;
+            outG = lut.green[(srcA << 8) | srcG]!;
+            outB = lut.blue[(srcA << 8) | srcB]!;
+            outA = lut.alpha[srcA]!;
+          }
+        }
+      }
+
+      const dstIdx = (dstRow + dx) << 2;
+      dst[dstIdx] = outR;
+      dst[dstIdx + 1] = outG;
+      dst[dstIdx + 2] = outB;
+      dst[dstIdx + 3] = outA;
+    }
+  }
+
+  image.bitmap.data = dst;
+  image.bitmap.width = w;
+  image.bitmap.height = h;
+
+  return image;
 }
 
 /**
@@ -247,6 +413,8 @@ export const methods = {
 
     if (matrixRotateAllowed) {
       matrixRotate(image, deg);
+    } else if (mode === true) {
+      advancedRotateResize(image, deg);
     } else {
       advancedRotate(image, deg, mode);
     }
